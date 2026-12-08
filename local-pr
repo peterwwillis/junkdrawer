@@ -1,0 +1,712 @@
+#!/usr/bin/env sh
+# local-pr - merge a branch into the local main branch the way a pull request would
+#
+#   local-pr [branch] [options]
+#
+# Merges <branch> (default: the current branch) into main (or master, or
+# --into) with a --no-ff merge commit, then pushes main if the repo has a
+# remote. Run it from anywhere inside the repo: if main is checked out in a
+# linked worktree, the merge happens there, so a task worktree can hand its
+# branch back to the main checkout.
+#
+# Options:
+#   -b, --into <branch>     merge into <branch> instead of main/master
+#   -m, --message <text>    extra paragraph for the merge commit body
+#   -n, --no-push           merge locally, do not push
+#   -s, --squash            squash instead of a merge commit
+#   -d, --delete-branch     delete <branch> locally once merged
+#   -R, --remove            after merging, remove everything that belonged to
+#                           <branch>: its Termic task (if one is running on it),
+#                           its git worktree, and the local branch. The task is
+#                           archived only once the merge and push have landed.
+#                           Run from the task's own worktree, the teardown is
+#                           handed to a detached background process: archiving
+#                           kills that terminal, but the detached process has no
+#                           controlling PTY, survives the kill, and finishes the
+#                           cleanup. The task is found by
+#                           the worktree the branch is checked out in, never by
+#                           branch name alone: feature/<name> repeats across
+#                           projects, and a branch-name match used to archive an
+#                           unrelated project's task. It refuses outright when
+#                           that worktree has uncommitted or untracked files, and
+#                           it stops at the first teardown step that fails rather
+#                           than deleting the worktree of a task it could not
+#                           archive. A remote branch is never deleted from here -
+#                           that is your call.
+#   -N, --dry-run           say what would happen, change nothing (it still reads:
+#                           git fetch, git log, and termic list/status run)
+#   -h, --help              this text
+#
+# Exit: 0 merged, pushed and removed; 1 whatever did not finish (a refused or
+# failed teardown stops before it can damage anything further).
+set -eu
+[ "${DEBUG:-0}" = "1" ] && set -x
+
+# ---- state -----------------------------------------------------------------
+# Options, from the command line.
+BASE=""
+TOPIC=""
+BODY=""
+PUSH=1
+SQUASH=0
+DELETE=0
+REMOVE=0
+DRYRUN=0
+SELF_FINISH=0     # internal: this run IS the detached self-teardown
+
+# Discovered from the repository (POSIX shell has no return values, so the
+# functions below fill these in).
+TOP=""            # repository root
+REMOTE=""         # remote that tracks BASE, if any
+WORK=""           # checkout where the merge happens (BASE's worktree)
+BASE_WT=""        # worktree that has BASE checked out, if any
+TOPIC_WT=""       # worktree that has TOPIC checked out, if any
+HEAD_BASE=""      # branch checked out in WORK
+GITDIR=""         # WORK's git dir, for in-progress-operation checks
+COUNT=0           # commits TOPIC has that BASE lacks
+ALREADY_MERGED=0  # 1 when COUNT is 0 (nothing to merge, cleanup may still run)
+PUSHED=0          # 1 when BASE was pushed
+SUBJ=""           # merge commit subject
+BODYMSG=""        # merge commit body
+MSG="$SUBJ"       # subject + body, for the dry run
+TERMIC=""         # termic CLI to use, when --remove needs one
+# Termic task to archive: id / project / name / path / main-checkout flag.
+TID=""
+TPROJ=""
+TNAME=""
+TPATH=""
+TMAIN=""
+
+# ---- output ----------------------------------------------------------------
+say()  { printf '%s\n' "$*"; }
+info() { printf 'local-pr: %s\n' "$*" >&2; }
+warn() { printf 'local-pr: warning: %s\n' "$*" >&2; }
+die()  { printf 'local-pr: %s\n' "$*" >&2; exit 1; }
+
+usage() { awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"; exit "${1:-0}"; }
+
+# ---- command line ----------------------------------------------------------
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)          usage 0 ;;
+            -n|--no-push)       PUSH=0; shift ;;
+            -s|--squash)        SQUASH=1; shift ;;
+            -d|--delete-branch) DELETE=1; shift ;;
+            -R|--remove)        REMOVE=1; DELETE=1; shift ;;
+            -N|--dry-run)       DRYRUN=1; shift ;;
+            --self-finish)      SELF_FINISH=1; REMOVE=1; DELETE=1; shift ;;  # internal, not in --help
+            -b|--into)          BASE="${2:?--into needs a branch name}"; shift 2 ;;
+            -m|--message)       BODY="${2:?--message needs text}"; shift 2 ;;
+            --)                 shift; break ;;
+            -*)                 die "unknown option: $1 (try --help)" ;;
+            *)                  [ -z "$TOPIC" ] || die "only one branch to merge; got '$TOPIC' and '$1'"
+                                TOPIC="$1"; shift ;;
+        esac
+    done
+    [ $# -eq 0 ] || die "unexpected argument: $1"
+}
+
+# ---- what are we merging, and where ---------------------------------------
+resolve_repo() {
+    TOP=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+    cd "$TOP"
+}
+
+resolve_base() {
+    if [ -z "$BASE" ]; then
+        if git show-ref --verify --quiet refs/heads/main; then
+            BASE=main
+        elif git show-ref --verify --quiet refs/heads/master; then
+            BASE=master
+        else
+            die "no main or master branch here; name the target with --into <branch>"
+        fi
+    fi
+    git show-ref --verify --quiet "refs/heads/$BASE" || die "no local branch '$BASE' to merge into"
+}
+
+resolve_topic() {
+    if [ -z "$TOPIC" ]; then
+        TOPIC=$(git rev-parse --abbrev-ref HEAD)
+        [ "$TOPIC" != "HEAD" ] || die "detached HEAD; name the branch to merge as an argument"
+    fi
+    [ "$TOPIC" != "$BASE" ] || die "refusing to merge '$BASE' into itself"
+    git rev-parse --verify --quiet "$TOPIC^{commit}" >/dev/null \
+        || die "no such branch or commit: '$TOPIC'"
+    # Everything after the merge (worktree, branch) is addressed by branch name,
+    # so a SHA, tag or remote ref can only be merged, never torn down.
+    if [ "$DELETE" = 1 ] && ! git show-ref --verify --quiet "refs/heads/$TOPIC"; then
+        die "--delete-branch/--remove needs a local branch; '$TOPIC' is not one"
+    fi
+}
+
+resolve_remote() {
+    REMOTE=$(git config "branch.$BASE.remote" 2>/dev/null || true)
+    if [ -z "$REMOTE" ] || [ "$REMOTE" = "." ]; then
+        # No upstream configured: origin is the sane guess. Anything else has to
+        # be unambiguous, because BASE gets pushed (and fast-forwarded) there.
+        if git remote | grep -qx origin; then
+            REMOTE=origin
+            info "$BASE has no upstream; using origin"
+        elif [ "$(git remote | grep -c . || true)" -eq 1 ]; then
+            REMOTE=$(git remote)
+            info "$BASE has no upstream; using the only remote, $REMOTE"
+        elif [ -n "$(git remote)" ]; then
+            REMOTE=""
+            die "$BASE has no upstream and this repo has several remotes ($(git remote | tr '\n' ' ')); set one with: git branch --set-upstream-to=<remote>/$BASE $BASE"
+        fi
+    fi
+    if [ -n "$REMOTE" ]; then
+        git fetch --quiet "$REMOTE" 2>/dev/null || warn "could not fetch from $REMOTE; using what is local"
+    fi
+}
+
+worktree_of() {   # $1=branch -> path that has it checked out, empty if none
+    git worktree list --porcelain \
+        | awk -v ref="refs/heads/$1" '/^worktree /{p=$2} $1=="branch" && $2==ref {print p; exit}'
+}
+
+# git refuses to check out a branch that is already checked out elsewhere, so
+# the merge happens in BASE's own checkout, whichever worktree that is.
+locate_checkouts() {
+    BASE_WT=$(worktree_of "$BASE")
+    TOPIC_WT=$(worktree_of "$TOPIC")
+    WORK="$BASE_WT"
+    if [ -z "$WORK" ]; then
+        WORK="$TOP"
+    elif [ "$WORK" != "$TOP" ]; then
+        info "$BASE is checked out at $WORK; merging there"
+    fi
+}
+
+check_clean() {
+    DIRTY=$(git -C "$WORK" status --porcelain --untracked-files=no)
+    [ -z "$DIRTY" ] || die "$WORK has uncommitted changes; commit or stash them first"
+}
+
+# The merge only lands commits, but --remove destroys the branch's worktree - and
+# `termic archive` takes the worktree with it before this script ever gets to run
+# `git worktree remove` (which would have refused). So refuse first, while the
+# work is still there: uncommitted or untracked files in that worktree are the one
+# thing --remove cannot be trusted around.
+check_topic_clean() {
+    [ "$REMOVE" = 1 ] || return 0
+    case "${TOPIC_WT:-}" in
+        ""|"$WORK"|"$TOP") return 0 ;;   # not a separate worktree to destroy
+    esac
+    [ -d "$TOPIC_WT" ] || return 0
+    DIRTY=$(git -C "$TOPIC_WT" status --porcelain --untracked-files=all)
+    [ -n "$DIRTY" ] || return 0
+    warn "$TOPIC_WT holds work that archiving and 'git worktree remove' would discard:"
+    printf '%s\n' "$DIRTY" | awk 'NR<=5 { print "  " $0 }' >&2
+    [ "$(printf '%s\n' "$DIRTY" | grep -c .)" -le 5 ] || info "  ... and more"
+    [ "$DRYRUN" = 1 ] && return 0
+    die "commit or stash that work in $TOPIC_WT, or merge without -R (then clean up by hand)"
+}
+
+# A merge or rebase left half-done makes every later step lie: 'git status' looks
+# dirty, so a re-run dies claiming uncommitted changes. Say what it really is.
+check_no_operation() {
+    GITDIR=$(git -C "$WORK" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    for OP in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+        [ -e "$GITDIR/$OP" ] || continue
+        die "$WORK is in the middle of another operation ($OP); finish or abort it first"
+    done
+}
+
+checkout_base() {
+    if [ -z "$BASE_WT" ]; then
+        [ "$DRYRUN" = 1 ] || git -C "$WORK" checkout --quiet "$BASE" 2>&1 \
+            || die "could not check out '$BASE' in $WORK"
+        return 0
+    fi
+    HEAD_BASE=$(git -C "$WORK" rev-parse --abbrev-ref HEAD)
+    [ "$HEAD_BASE" = "$BASE" ] || die "$WORK is on '$HEAD_BASE', not '$BASE'"
+}
+
+# Bring BASE up to date, but only the safe direction: fast-forward when this
+# clone has no commits of its own, warn and carry on when they have diverged.
+sync_base() {
+    [ -n "$REMOTE" ] || return 0
+    git rev-parse --verify --quiet "refs/remotes/$REMOTE/$BASE" >/dev/null || return 0
+    AHEAD=$(git -C "$WORK" rev-list --count "$REMOTE/$BASE..$BASE")
+    BEHIND=$(git -C "$WORK" rev-list --count "$BASE..$REMOTE/$BASE")
+    if [ "$BEHIND" -gt 0 ] && [ "$AHEAD" -eq 0 ]; then
+        info "$BASE is $BEHIND commit(s) behind $REMOTE/$BASE; fast-forwarding"
+        [ "$DRYRUN" = 1 ] || git -C "$WORK" merge --quiet --ff-only "$REMOTE/$BASE" \
+            || die "could not fast-forward $BASE to $REMOTE/$BASE in $WORK"
+    elif [ "$BEHIND" -gt 0 ]; then
+        warn "$BASE and $REMOTE/$BASE have diverged ($AHEAD local, $BEHIND remote); merging as-is"
+    fi
+}
+
+# ---- the merge commit ------------------------------------------------------
+plan_merge() {
+    if [ "$SQUASH" = 1 ]; then
+        SUBJ="Squash '$TOPIC' into $BASE"
+    else
+        SUBJ="Merge branch '$TOPIC'"
+    fi
+    COUNT=$(git -C "$WORK" rev-list --count "$BASE..$TOPIC")
+    if [ "$COUNT" -eq 0 ]; then
+        # Still let --remove/--delete run: a second invocation is how you clean
+        # up after merging from inside the branch's own worktree.
+        info "'$TOPIC' has no commits that '$BASE' lacks - nothing to merge"
+        ALREADY_MERGED=1
+    elif [ "$SQUASH" = 1 ] \
+        && [ -n "$(git -C "$WORK" log -n 1 --format=%s --fixed-strings --grep="$SUBJ" "$BASE" 2>/dev/null)" ]; then
+        # A squash leaves the topic's own commits unmerged forever, so the count
+        # above stays non-zero and a second -s run would apply the same diff again.
+        # The subject this script writes is unique enough to stop that.
+        info "'$SUBJ' is already on $BASE - not squashing it a second time"
+        ALREADY_MERGED=1
+    fi
+    LIST=$(git -C "$WORK" log --oneline --no-decorate "$BASE..$TOPIC" | head -n 20)
+    if [ "$COUNT" -gt 20 ]; then
+        LIST="$LIST
+... and $((COUNT - 20)) more"
+    fi
+    BODYMSG=$LIST
+    [ -z "$BODY" ] || BODYMSG="$BODY
+
+$BODYMSG"
+    BODYMSG="$BODYMSG
+
+Local equivalent of a pull request merge (local-pr).
+Refs: $TOPIC"
+    MSG=$SUBJ
+    [ -z "$BODYMSG" ] || MSG="$MSG
+
+$BODYMSG"
+}
+
+print_plan() {
+    say "repo:    $TOP"
+    say "work:    $WORK"
+    say "merge:   $TOPIC -> $BASE ($COUNT commit(s))"
+    say "remote:  ${REMOTE:-none}${REMOTE:+ (push: $([ "$PUSH" = 1 ] && echo yes || echo no))}"
+}
+
+# A failed merge is not always a conflict, and naming the wrong cause sends the
+# human looking for something that never happened.
+merge_failed() {   # $1=what was being attempted
+    if [ -n "$(git -C "$WORK" ls-files --unmerged 2>/dev/null | head -n 1)" ]; then
+        die "$1 stopped with conflicts; resolve them in $WORK, then commit"
+    fi
+    die "$1 failed in $WORK - see git's message above (an untracked file in the way, or a hook rejected)"
+}
+
+do_merge() {
+    [ "$ALREADY_MERGED" = 0 ] || return 0
+    if [ "$SQUASH" = 1 ]; then
+        git -C "$WORK" merge --squash --quiet "$TOPIC" || merge_failed "squash merge"
+        git -C "$WORK" commit --quiet -m "$SUBJ" -m "$BODYMSG" \
+            || die "squash commit failed in $WORK - see git's message above"
+    else
+        git -C "$WORK" merge --no-ff --quiet -m "$SUBJ" -m "$BODYMSG" "$TOPIC" \
+            || merge_failed "merge"
+    fi
+    say "merged:  $(git -C "$WORK" rev-parse --short HEAD) on $BASE"
+}
+
+do_push() {
+    [ "$PUSH" = 1 ] || return 0
+    if [ -z "$REMOTE" ]; then
+        say "pushed:  no remote configured - merge is local only"
+        return 0
+    fi
+    # "Nothing to merge" is not "nothing to push": an earlier run may have merged
+    # and then failed here, or the merge was made by hand. Decide on the remote's
+    # state, not on this run's COUNT, or the merge stays local forever while the
+    # branch that held it gets deleted.
+    if git rev-parse --verify --quiet "refs/remotes/$REMOTE/$BASE" >/dev/null; then
+        AHEAD=$(git rev-list --count "$REMOTE/$BASE..$BASE")
+        BEHIND=$(git rev-list --count "$BASE..$REMOTE/$BASE")
+        if [ "$AHEAD" -eq 0 ]; then
+            PUSHED=1
+            if [ "$BEHIND" -eq 0 ]; then
+                say "pushed:  $REMOTE/$BASE is already up to date"
+            else
+                say "pushed:  nothing to push - $REMOTE/$BASE has $BEHIND commit(s) this clone lacks"
+            fi
+            return 0
+        fi
+    fi
+    git -C "$WORK" push "$REMOTE" "$BASE" || die "push to $REMOTE/$BASE failed; the merge is local only"
+    PUSHED=1
+    git fetch --quiet "$REMOTE" 2>/dev/null || true
+    git rev-parse --verify --quiet "refs/remotes/$REMOTE/$BASE" >/dev/null || return 0
+    L=$(git rev-list --count "$BASE..$REMOTE/$BASE")
+    R=$(git rev-list --count "$REMOTE/$BASE..$BASE")
+    if [ "$L" -eq 0 ] && [ "$R" -eq 0 ]; then
+        say "pushed:  $REMOTE/$BASE is up to date"
+    else
+        warn "$REMOTE/$BASE differs after the push ($L behind, $R ahead)"
+    fi
+}
+
+# ---- the pieces --remove tears down ---------------------------------------
+find_termic() {
+    [ "$REMOVE" = 1 ] || return 0
+    if [ -n "${TERMIC_CLI:-}" ] && [ -x "${TERMIC_CLI}" ]; then
+        TERMIC="$TERMIC_CLI"
+    elif command -v termic >/dev/null 2>&1; then
+        TERMIC=$(command -v termic)
+    fi
+}
+
+# Project objects from `termic project list --json`, one per line. Those objects
+# are flat (id, name, root_path, tasks, default_agent, type), so splitting each at
+# its own `{"id":"` is exact. Task objects are no longer read this way: see
+# termic_task_for_branch, which asks for one task at a time instead of parsing a
+# stream that may grow nested objects also starting with `{"id":"`.
+termic_project_lines() {
+    [ -n "$TERMIC" ] || return 0
+    "$TERMIC" project list --json --no-launch 2>/dev/null \
+        | sed 's/{"id":"/\
+{"id":"/g'
+}
+
+# The FIRST value of "$1" on a line, anchored at the first occurrence on purpose:
+# termic documents its payload as additive ("fields only ever grow"), so a nested
+# object arriving later must never shadow the item's own field - which is exactly
+# what a greedy `sed 's/.*"id":"\([^"]*\)".*/\1/'` does.
+json_field() {   # $1=key; one line on stdin
+    awk -v key="\"$1\":\"" '{
+        at = index($0, key)
+        if (!at) exit
+        rest = substr($0, at + length(key))
+        end = index(rest, "\"")
+        print (end ? substr(rest, 1, end - 1) : rest)
+    }'
+}
+
+# Root path of a Termic project, by name. Empty when the name is unknown OR when
+# two projects share it - in either case there is no root worth comparing against.
+project_root_of() {   # $1=project name
+    [ -n "${1:-}" ] || return 0
+    LINES=$(termic_project_lines) || return 0
+    MATCHES=$(printf '%s\n' "$LINES" | grep -F "\"name\":\"$1\"" || true)
+    [ -n "$MATCHES" ] || return 0
+    [ "$(printf '%s\n' "$MATCHES" | grep -c .)" -eq 1 ] || return 0
+    printf '%s' "$MATCHES" | json_field root_path
+}
+
+# Task rows on stdin (id<TAB>project<TAB>name<TAB>path<TAB>main) as warnings, so a
+# refused archive still says which tasks it refused.
+warn_task_rows() {
+    while IFS= read -r CAND; do
+        [ -n "$CAND" ] || continue
+        warn "  $(printf '%s' "$CAND" | cut -f2)/$(printf '%s' "$CAND" | cut -f3) ($(printf '%s' "$CAND" | cut -f1))"
+    done
+}
+
+# Which Termic task owns $1? Branch names are NOT unique: tasks created with the
+# default naming all get feature/<task name>, so feature/pi-1 can exist in several
+# projects at once, and matching on the branch alone archived a different
+# project's task (see misc-tasks: local-pr-termic-task-lookup-log.md). So the task
+# is identified by the worktree git says has the branch checked out; the branch
+# name is only a fallback, and only when it names one task of THIS repository's
+# project. Ambiguity is reported, never settled by whichever row came first.
+#
+# Each task is read from its own `termic status --json` object instead of from a
+# split-up `list` stream, so no nested object can supply the id, path or branch.
+termic_task_for_branch() {   # $1=branch -> "id<TAB>project<TAB>name<TAB>path<TAB>main_checkout"
+    [ -n "$TERMIC" ] || return 0
+    [ -n "${1:-}" ] || return 0
+    if ! IDS=$("$TERMIC" list --quiet --no-launch 2>/dev/null); then
+        warn "could not ask Termic for its tasks (termic list failed); nothing archived"
+        return 0
+    fi
+    [ -n "$IDS" ] || return 0
+
+    CANDIDATES=""
+    NBRANCH=0
+    # shellcheck disable=SC2086  # task ids: one per line, splitting is intended
+    for TASK_ID in $IDS; do
+        if ! JSON=$("$TERMIC" status "$TASK_ID" --json --no-launch 2>/dev/null); then
+            warn "could not read Termic task $TASK_ID; nothing archived"
+            return 0
+        fi
+        [ -n "$JSON" ] || continue
+        T_PATH=$(printf '%s' "$JSON" | json_field path)
+        MAIN=0
+        case "$JSON" in *'"is_main_checkout":true'*) MAIN=1 ;; esac
+        # Exact: one worktree, one branch, one task. A path is unique, so stop here.
+        if [ -n "$TOPIC_WT" ] && [ "$T_PATH" = "$TOPIC_WT" ]; then
+            printf '%s\t%s\t%s\t%s\t%s\n' "$TASK_ID" \
+                "$(printf '%s' "$JSON" | json_field project)" \
+                "$(printf '%s' "$JSON" | json_field name)" "$T_PATH" "$MAIN"
+            return 0
+        fi
+        [ "$(printf '%s' "$JSON" | json_field branch)" = "$1" ] || continue
+        NBRANCH=$((NBRANCH + 1))
+        CANDIDATES="${CANDIDATES}${CANDIDATES:+
+}${TASK_ID}	$(printf '%s' "$JSON" | json_field project)	$(printf '%s' "$JSON" | json_field name)	${T_PATH}	${MAIN}"
+    done
+    [ "$NBRANCH" -gt 0 ] || return 0
+
+    # Fallback for a Termic path that does not string-match git's (a symlinked
+    # project root, say): one branch match, from this repo's project, or nothing.
+    ROWS=""
+    while IFS= read -r CAND; do
+        [ -n "$CAND" ] || continue
+        [ "$(project_root_of "$(printf '%s' "$CAND" | cut -f2)")" = "$TOP" ] || continue
+        ROWS="${ROWS}${ROWS:+
+}${CAND}"
+    done <<EOF_CANDIDATES
+$CANDIDATES
+EOF_CANDIDATES
+    NROWS=$(printf '%s\n' "$ROWS" | grep -c . || true)
+    if [ "$NROWS" -gt 1 ]; then
+        warn "'$1' is a branch name used by $NROWS Termic tasks in $TOP; not guessing"
+        printf '%s\n' "$ROWS" | warn_task_rows
+        return 0
+    fi
+    if [ "$NROWS" -eq 1 ]; then
+        printf '%s\n' "$ROWS" | head -n 1
+        return 0
+    fi
+    # The usual case this script must survive: the branch name belongs to tasks in
+    # other projects and to none here.
+    warn "'$1' names Termic tasks in other projects, none in $TOP; not archiving"
+    printf '%s\n' "$CANDIDATES" | warn_task_rows
+    return 0
+}
+
+# True when $PWD is $1 or under it (used to see whether this shell lives in a
+# worktree that is about to be torn down).
+shell_inside() {
+    [ -n "${1:-}" ] || return 1
+    case "$PWD" in
+        "$1"|"$1"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Read-only: work out which Termic task owns the branch, and say what --remove
+# would do with it. Archiving happens later, after the merge landed.
+plan_termic() {
+    [ "$REMOVE" = 1 ] || return 0
+    ROW=$(termic_task_for_branch "$TOPIC" || true)
+    if [ -z "$ROW" ]; then
+        info "no Termic task is running on '$TOPIC'"
+        return 0
+    fi
+    TID=$(printf '%s' "$ROW" | cut -f1)
+    TPROJ=$(printf '%s' "$ROW" | cut -f2)
+    TNAME=$(printf '%s' "$ROW" | cut -f3)
+    TPATH=$(printf '%s' "$ROW" | cut -f4)
+    TMAIN=$(printf '%s' "$ROW" | cut -f5)
+    if [ "$TMAIN" = 1 ]; then
+        warn "Termic task $TPROJ/$TNAME works in a main checkout, not a worktree; not archived"
+        TID=""
+        return 0
+    fi
+    # The path belongs in the plan: a project/name that does not match this repo
+    # is visible here, before anything is killed.
+    say "remove:  Termic task $TPROJ/$TNAME ($TID) at $TPATH"
+}
+
+# True when archiving the found task would kill or strand this very shell: it
+# is the task's own terminal, or it sits inside the worktree archive removes.
+teardown_hits_shell() {
+    [ -n "$TID" ] || return 1
+    [ "$TID" = "${TERMIC_TASK_ID:-}" ] || shell_inside "$TOPIC_WT"
+}
+
+# US-27: the merge and push have landed, but archiving this task kills the
+# terminal running us. Hand the whole remaining teardown to a detached copy of
+# this script: a new session has no controlling PTY, so termic's kill of the
+# agent PTYs cannot reach it. The copy re-runs the pipeline from the main
+# checkout - merge and push are already done and no-op - then archives,
+# removes the worktree and deletes the branch as usual. Its output goes
+# nowhere: by then the terminal it came from is gone.
+spawn_self_teardown() {
+    if ! command -v setsid >/dev/null 2>&1; then
+        die "not archiving $TPROJ/$TNAME: this shell runs in its worktree and setsid is unavailable; rerun from $WORK, or: termic archive $TID --yes"
+    fi
+    say "remove:  Termic task $TPROJ/$TNAME ($TID) - detached cleanup will archive it, remove the worktree and delete branch $TOPIC"
+    info "this terminal is about to be archived; the cleanup continues without it"
+    set -- --self-finish "$TOPIC" --into "$BASE"
+    [ "$SQUASH" = 0 ] || set -- "$@" --squash
+    [ "$PUSH" = 1 ] || set -- "$@" --no-push
+    # The delay lets the calling agent finish its last reply before the kill.
+    setsid sh -c 'sleep 5; exec "$0" "$@"' "$0" "$@" >/dev/null 2>&1 </dev/null &
+    exit 0
+}
+
+# Archiving kills the task's agents and terminal, so it runs AFTER the merge
+# and push. When this shell IS that terminal, the teardown is handed off to a
+# detached process instead of refused (spawn_self_teardown exits).
+archive_termic() {
+    [ "$REMOVE" = 1 ] || return 0
+    [ -n "$TID" ] || return 0
+    if teardown_hits_shell; then
+        spawn_self_teardown
+    fi
+    # From here on a failure must stop the run: removing the worktree or deleting
+    # the branch of a task that is still alive leaves an agent running in a
+    # directory that no longer exists.
+    if ! "$TERMIC" archive "$TID" --yes >/dev/null 2>&1; then
+        die "could not archive Termic task $TPROJ/$TNAME ($TID); nothing was removed - worktree and branch are still there"
+    fi
+    # Exit 0 is not proof anything was archived, so confirm the task is gone
+    # instead of reporting it as removed on trust.
+    if IDS=$("$TERMIC" list --quiet --no-launch 2>/dev/null); then
+        if printf '%s\n' "$IDS" | grep -qxF "$TID"; then
+            die "termic archive $TID reported success but the task is still listed; nothing was removed - check 'termic status $TID'"
+        fi
+    else
+        say "removed: Termic task $TPROJ/$TNAME (unconfirmed: termic list failed)"
+        return 0
+    fi
+    say "removed: Termic task $TPROJ/$TNAME"
+}
+
+remove_worktree() {
+    [ "$REMOVE" = 1 ] || return 0
+    case "${TOPIC_WT:-}" in
+        "")
+            ;;  # the branch had no worktree of its own
+        "$WORK")
+            # It was checked out in the checkout we just merged in; that one now
+            # holds $BASE, so there is no separate worktree left to tear down.
+            info "'$TOPIC' was checked out in $WORK itself; no separate worktree to remove"
+            ;;
+        *)
+            # TOPIC_WT = TOP means the caller started inside the worktree that
+            # has to go. A detached self-teardown has since moved to WORK, so
+            # refuse only while this shell really is still inside it.
+            if [ "$TOPIC_WT" = "$TOP" ] && shell_inside "$TOPIC_WT"; then
+                die "not removing $TOPIC_WT: this shell is inside it; rerun from $WORK"
+            fi
+            if [ ! -d "$TOPIC_WT" ]; then
+                git worktree prune
+                say "removed: worktree $TOPIC_WT (already gone)"
+                return 0
+            fi
+            if git worktree remove "$TOPIC_WT" >/dev/null 2>&1; then
+                say "removed: worktree $TOPIC_WT"
+                return 0
+            fi
+            # Never force: that discards uncommitted work. check_topic_clean
+            # should have caught this first, so say what is in the way rather
+            # than deleting it.
+            die "could not remove worktree $TOPIC_WT; left in place (inspect: git -C $TOPIC_WT status --short)"
+            ;;
+    esac
+}
+
+delete_branch() {
+    [ "$DELETE" = 1 ] || return 0
+    if git show-ref --verify --quiet "refs/heads/$TOPIC"; then
+        if [ "$SQUASH" = 1 ]; then
+            # A squash merge never makes the topic's commits ancestors of $BASE,
+            # so `git branch -d` refuses a branch that has in fact landed. The
+            # squash commit on $BASE is the proof (this run created it, or
+            # plan_merge found it), so -D is safe here and only here.
+            if git -C "$WORK" branch -D "$TOPIC" >/dev/null 2>&1; then
+                say "deleted: local branch $TOPIC (squash-merged)"
+            else
+                die "could not delete local branch $TOPIC"
+            fi
+        elif git -C "$WORK" branch -d "$TOPIC" >/dev/null 2>&1; then
+            say "deleted: local branch $TOPIC"
+        elif [ -n "$TOPIC_WT" ] && [ -d "$TOPIC_WT" ]; then
+            die "branch $TOPIC stays: it is still checked out at $TOPIC_WT"
+        else
+            die "could not delete local branch $TOPIC: git does not consider it merged into $BASE"
+        fi
+    fi
+    if [ -n "$REMOTE" ] && [ "$PUSHED" = 1 ] \
+        && git ls-remote --exit-code --heads "$REMOTE" "$TOPIC" >/dev/null 2>&1; then
+        say "left:    remote branch $REMOTE/$TOPIC still exists (delete it yourself if you want)"
+    fi
+}
+
+# ---- the run ---------------------------------------------------------------
+# What follows a dry run must be what the real run would do: no claiming a
+# teardown the live run would refuse (main-checkout task, shell inside the
+# worktree, ambiguous match, dirty worktree).
+interrupted() {
+    printf 'local-pr: interrupted; nothing further will run. State check: git -C %s status\n' "$WORK" >&2
+    exit 130
+}
+
+dry_run() {
+    if [ "$ALREADY_MERGED" = 0 ]; then
+        say "--- would $([ "$SQUASH" = 1 ] && echo squash || echo 'merge --no-ff') with:"
+        printf '%s\n' "$MSG" | sed 's/^/    /'
+    fi
+    if [ "$REMOVE" = 1 ]; then
+        if [ -n "$TID" ]; then
+            if teardown_hits_shell; then
+                say "--- would then hand off to a detached cleanup: archive Termic task $TPROJ/$TNAME ($TID), remove the worktree, delete branch $TOPIC (this terminal is archived)"
+            else
+                say "--- would then archive Termic task $TPROJ/$TNAME ($TID) at $TPATH"
+            fi
+        fi
+        if [ "$TMAIN" = 1 ]; then
+            say "--- would then leave the Termic task alone (it works in a main checkout)"
+        fi
+        case "${TOPIC_WT:-}" in
+            "")      say "--- would then delete branch $TOPIC (it has no separate worktree)" ;;
+            "$WORK") say "--- would then delete branch $TOPIC (its worktree is $WORK itself)" ;;
+            "$TOP")
+                if teardown_hits_shell; then
+                    say "--- would then remove worktree $TOPIC_WT and delete branch $TOPIC (in the detached cleanup)"
+                else
+                    say "--- would refuse: this shell is inside $TOPIC_WT"
+                fi
+                ;;
+            *)       say "--- would then remove worktree $TOPIC_WT and delete branch $TOPIC" ;;
+        esac
+    fi
+}
+
+main() {
+    parse_args "$@"
+    resolve_repo
+    resolve_base
+    resolve_topic
+    resolve_remote
+    locate_checkouts
+    if [ "$SELF_FINISH" = 1 ]; then
+        # Detached continuation of a self-teardown: leave the worktree that is
+        # about to be removed, and stop being the task's own terminal, so the
+        # normal guards let the teardown through.
+        cd "$WORK" || die "cannot enter $WORK to finish the teardown"
+        unset TERMIC_TASK_ID
+    fi
+    trap interrupted INT TERM HUP
+    # An in-progress merge makes the working tree look dirty; name the real cause
+    # before check_clean can blame the human for changes they did not make.
+    check_no_operation
+    check_clean
+    # Before checkout_base: that switches this checkout's branch, and a Termic
+    # task working here should hear about it before it happens, not after.
+    find_termic
+    plan_termic
+    check_topic_clean
+    checkout_base
+    sync_base
+    plan_merge
+    print_plan
+    if [ "$DRYRUN" = 1 ]; then
+        dry_run
+        exit 0
+    fi
+    # Merged and pushed before anything is torn down: archiving a Termic task
+    # kills its terminal, so it must not happen while a failure could still
+    # leave the work only in the worktree. Each teardown step dies rather than
+    # carrying on, so a failure cannot leave a live task without its worktree.
+    do_merge
+    do_push
+    archive_termic
+    remove_worktree
+    delete_branch
+}
+
+main "$@"
