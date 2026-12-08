@@ -1,7 +1,14 @@
 #!/usr/bin/env sh
-# Pin pi-web-ui to the pi-managed SDK copy in ~/.pi/agent/npm/node_modules.
-# The default "follow newer pi SDK" PATH scan picks up the mise pi *binary*
-# install (~/.local/share/mise/installs/pi/...), which has package.json but no
-# dist/ -> "Cannot find module .../dist/index.js".
-export PI_WEB_SDK=bundled
+# Pin pi-web-ui to the mise-managed pi SDK (npm backend, pinned Node 22).
+# PI_WEB_SDK_DIR is the supported explicit hook (pi-web-ui issue #482); the
+# resolver only accepts it if it is >= the bundled copy (never-downgrade).
+# The `latest` symlink is maintained by mise, so this survives `mise up`.
+SDK_DIR="$HOME/.local/share/mise/installs/npm-earendil-works-pi-coding-agent/latest/node_modules/@earendil-works/pi-coding-agent"
+if [ -f "$SDK_DIR/dist/index.js" ]; then
+    export PI_WEB_SDK_DIR="$SDK_DIR"
+else
+    # SDK copy missing (mise layout change / upgrade in flight): fall back to
+    # the bundled copy rather than crash with "Cannot find module dist/index.js".
+    export PI_WEB_SDK=bundled
+fi
 exec ~/.pi/agent/npm/node_modules/pi-web-ui/bin/pi-web-ui.mjs "$@"
