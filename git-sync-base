@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# git-sync-base: find the branch the current branch is based on, say whether that base has moved,
+# and offer to rebase onto it. Only your own commits are replayed (git rebase --onto <base> <fork point>),
+# so it also works when the base branch was rewritten or force-pushed.
+#
+#   bin/git-sync-base                 detect the base, fetch, report, ask before rebasing
+#   bin/git-sync-base --base REF      use REF (for example origin/main) instead of detecting; saved for next time
+#   bin/git-sync-base --yes           rebase without asking
+#   bin/git-sync-base --no-fetch      do not run `git fetch` first
+#   bin/git-sync-base --forget        drop the saved base for this branch and detect again
+#
+# Put bin/ on your PATH (or symlink this file as `git-sync-base`) to run it as `git sync-base`.
+#
+# How the base is found: a base saved earlier (git config branch.<name>.basebranch) wins. Otherwise every
+# origin branch is a candidate; the one the current branch forked from most recently wins, using the
+# reflog of the remote refs (`git merge-base --fork-point`) so a base that has moved is still recognised.
+# That reflog only exists for refs this clone has fetched more than once; in a fresh clone only a base
+# that has not moved can be detected, so pass --base once.
+#
+# Never pushes. After a rebase of a branch that is already on origin, push with --force-with-lease.
+set -euo pipefail
+
+base="" assume_yes=0 do_fetch=1 forget=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) base="${2:?--base needs a ref}"; shift 2 ;;
+    --yes|-y) assume_yes=1; shift ;;
+    --no-fetch) do_fetch=0; shift ;;
+    --forget) forget=1; shift ;;
+    -h|--help) sed -n '2,/^set /p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "not in a git repository" >&2; exit 2; }
+branch=$(git symbolic-ref --quiet --short HEAD) || { echo "detached HEAD: check out a branch first" >&2; exit 2; }
+key="branch.$branch.basebranch"
+
+[ $forget -eq 1 ] && git config --unset "$key" 2>/dev/null || true
+if [ $do_fetch -eq 1 ]; then
+  echo "Fetching origin..."
+  git fetch --quiet --prune origin
+fi
+
+# Prints the fork point of $1 and HEAD: the last commit of $1 that this branch is built on, or nothing.
+fork_point() {
+  git merge-base --fork-point "$1" HEAD 2>/dev/null \
+    || { git merge-base --is-ancestor "$1" HEAD 2>/dev/null && git rev-parse "$1"; } \
+    || true
+}
+
+if [ -z "$base" ]; then
+  base=$(git config --get "$key" || true)
+  [ -n "$base" ] && echo "Base (saved for this branch): $base"
+else
+  git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "no such ref: $base" >&2; exit 2; }
+  git config "$key" "$base"
+  echo "Base: $base (saved; --forget to clear)"
+fi
+
+if [ -z "$base" ]; then
+  echo "Looking for the branch '$branch' was started from..."
+  # One pass, no per-branch git calls: number this branch's history newest first (topological order), then
+  # look every origin branch up in it, using its current tip and every tip it has had (its reflog). A branch
+  # scores the position of its nearest commit in our history; the base is the closest, which holds even if
+  # the base moved or was rewritten since (its old tip is still in the reflog).
+  tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
+  git rev-list --topo-order HEAD | awk '{print $1, NR}' > "$tmp"
+  best=$({ git for-each-ref --format='T %(refname:short) %(objectname)' refs/remotes/origin
+           git log -g --remotes=origin --format='R %gd %H'; } |
+    awk -v self="origin/$branch" -v sfile="$tmp" '
+      BEGIN { while ((getline l < sfile) > 0) { split(l, a, " "); idx[a[1]] = a[2] } }
+      { name = $2; h = $3
+        if ($1 == "R") { sub(/^refs\/remotes\//, "", name); sub(/@\{[0-9]+\}$/, "", name) }
+        if (name == "origin/HEAD" || name == "origin" || name == self) next
+        if (h in idx && (!(name in best) || idx[h] < best[name])) best[name] = idx[h] }
+      END { for (n in best) print best[n], (n ~ /\/(main|master)$/ ? 1 : 0), n }' |
+    sort -k1,1n -k2,2n | head -n 1 | cut -d' ' -f3-) || true
+  if [ -z "$best" ]; then
+    echo "Could not tell what '$branch' is based on. Run: $(basename "$0") --base origin/<branch>" >&2
+    exit 1
+  fi
+  base=$best
+  echo "Base (detected): $base"
+fi
+
+fp=$(fork_point "$base")
+if [ -z "$fp" ]; then
+  echo "'$branch' has no common history with $base that git can pin down." >&2
+  echo "Check the base, or rebase by hand: git rebase --onto $base <last commit of the old base> $branch" >&2
+  exit 1
+fi
+
+mine=$(git rev-list --count "$fp..HEAD")
+echo "'$branch' = $(git rev-parse --short "$fp") (fork point on $base) + $mine commit(s) of its own"
+
+new=$(git rev-list --count "$fp..$base")
+if [ "$new" -eq 0 ]; then
+  echo "Up to date: $base has nothing new since the fork point."
+  exit 0
+fi
+
+echo "$base has $new new commit(s) since then:"
+git log --oneline --no-decorate -n 15 "$fp..$base" | sed 's/^/  /'
+[ "$new" -gt 15 ] && echo "  ... and $((new - 15)) more"
+
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "Working tree has uncommitted changes. Commit or stash them, then run this again." >&2
+  exit 1
+fi
+
+if [ $assume_yes -ne 1 ]; then
+  if ! ( : </dev/tty ) 2>/dev/null; then echo "No terminal to ask on; use --yes to rebase."; exit 0; fi
+  printf "Rebase %s onto %s (replaying your %s commit(s))? [y/N] " "$branch" "$base" "$mine" >/dev/tty
+  read -r answer </dev/tty || answer=""
+  case "$answer" in y|Y|yes|YES) ;; *) echo "Not rebased."; exit 0 ;; esac
+fi
+
+if git rebase --onto "$base" "$fp" "$branch"; then
+  echo "Rebased $branch onto $base."
+  if git rev-parse --verify --quiet "origin/$branch" >/dev/null; then
+    echo "origin/$branch exists, so publish with: git push --force-with-lease"
+  fi
+else
+  echo "Rebase stopped on a conflict. Fix the files, then 'git add' them and 'git rebase --continue'," >&2
+  echo "or undo it with 'git rebase --abort'." >&2
+  exit 1
+fi
